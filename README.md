@@ -2,13 +2,19 @@
 
 [![CI](https://github.com/zainfarooq526/order-execution-sim/actions/workflows/ci.yml/badge.svg)](https://github.com/zainfarooq526/order-execution-sim/actions/workflows/ci.yml)
 
-A limit order book matching engine in C++, a Scala client that works large orders into it with TWAP and VWAP, a Python market simulator to trade against, and a report that measures how well each algo did.
+Three programs that talk to each other:
 
-**Stack:** C++20 · CMake · GoogleTest · Scala 3 · sbt · munit · Python · matplotlib · GitHub Actions
+1. a **matching engine** in C++ (a limit order book behind a TCP server),
+2. an **execution client** in Scala that takes a big order and feeds it into the engine in pieces, using TWAP or VWAP,
+3. a **fake market** in Python that fires random orders at the engine so there's something to trade against.
+
+Then a report that reads the engine's log and says how well each algo did.
+
+I ran TWAP and VWAP head to head over 20 simulated markets. In theory VWAP should come out ahead. It didn't:
 
 ![Slippage per run](docs/slippage.png)
 
-## What's in it
+The bars are basically the same height in every run. [Why that happened](#twap-vs-vwap) is further down, and I think it's the most useful thing I got out of the project.
 
 ```mermaid
 flowchart LR
@@ -20,28 +26,21 @@ flowchart LR
     R --> D[docs/execution-report.md]
 ```
 
-| Part | Where | What it does |
-|---|---|---|
-| Matching engine | `engine/` | Limit order book with price-time priority. Limit, market, cancel and amend. Runs as a single-threaded TCP server and logs every event to CSV. |
-| Execution client | `ems/` | Takes one large "parent" order and splits it into child orders over time. This is what an execution management system (EMS) does for a trader. |
-| Market simulator | `sim/` | Sends a seeded stream of random orders so there is a market to trade against, and runs the scenarios. |
-| Report | `report/` | Reads the event logs and works out slippage, fill rate and child-order counts for each parent order. |
+## Build and run
 
-## Run it locally
-
-Needs a C++20 compiler, CMake, a JDK, sbt and Python 3.10+.
+You need a C++20 compiler, CMake, a JDK, sbt and Python 3.10+. That's a lot of toolchain, I know.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-make build      # engine with CMake, EMS with sbt
-make test       # 31 C++ tests, 26 Scala tests, 3 Python tests
-make bench      # order book throughput and latency
-make run        # 20 seeded markets x TWAP and VWAP, about 5 minutes
-make report     # writes docs/execution-report.md and docs/slippage.png
+make build      # CMake for the engine, sbt for the Scala client
+make test       # 31 C++ tests, 26 Scala, 3 Python
+make bench      # order book speed
+make run        # 20 markets x 2 algos, takes about 5 minutes
+make report     # writes docs/execution-report.md and the chart
 ```
 
-To watch one run by hand, in three terminals:
+If you'd like to watch a single run, open three terminals:
 
 ```bash
 ./engine/build/engine --port 9001 --log logs/events.csv
@@ -49,42 +48,44 @@ python sim/flow.py --port 9001 --seed 1 --duration 6
 cd ems && sbt "run --algo twap --side buy --qty 5000 --slices 10 --slice-ms 400"
 ```
 
-## The order book
+## The order book (`engine/`)
 
-Prices are integers (ticks). There is no floating point anywhere near money.
+Prices are integers, in ticks. 0.1 can't be stored exactly as a float, and an order book spends all day asking "are these two prices equal?", so floats are out.
 
-- Each side is a `std::map` from price to a FIFO queue (`std::list`) of orders. Bids sort high to low and asks low to high, so the best price is always `begin()`.
-- A hash map from order id to (side, price, list iterator) finds any order without searching.
+Each side of the book is a `std::map` from price to a queue of orders at that price. Bids are sorted high to low and asks low to high, which makes the best price `begin()` on both sides. The queue is a `std::list`. On top of that there's a hash map from order id to where that order sits (side, price, list iterator), so cancelling doesn't have to search for it.
 
-| Operation | Cost | Why |
-|---|---|---|
-| Best bid / ask | O(1) | `begin()` of the map |
-| Add at an existing price | O(log P) | find the level, push to the back of its queue |
-| Add at a new price | O(log P) | insert a level |
-| Cancel | O(1) average, O(log P) if it empties the level | hash lookup, then erase through the stored list iterator |
-| Amend down in size | O(1) average | changed in place, keeps its place in the queue |
-| Amend price or size up | cancel + add | goes to the back of the queue |
-| Match | O(fills + levels emptied) | walks from the best price |
+| Operation | Cost |
+|---|---|
+| Best bid or ask | O(1) |
+| Add an order | O(log P), P = number of price levels on that side |
+| Cancel | O(1) on average, O(log P) if it was the last order at its price |
+| Amend to a smaller size | O(1), and it keeps its place in line |
+| Amend the price, or to a bigger size | a cancel plus an add, so it goes to the back |
+| Match | O(number of fills + levels used up) |
 
-P is the number of price levels on that side. `std::list` is used for the queues because erasing from the middle doesn't invalidate the iterators stored for every other order.
+Why `std::list` when everyone says never use `std::list`: every resting order has an iterator stored in the hash map, and erasing from the middle of a list doesn't invalidate anyone else's iterator. A vector or deque would.
 
-Matching is price-time priority: best price first, and at the same price whoever arrived first. A trade always happens at the resting order's price. A market order takes what is there and the rest is dropped.
+Matching is price-time priority. Best price goes first, and at the same price whoever got there first. The trade happens at the resting order's price, so if you bid 102 against an offer at 100 you pay 100. Market orders take whatever is on the book and the unfilled part is thrown away.
 
-### Benchmark
+There are 31 GoogleTest cases. The ones I'd look at first are the amend tests, because "does this amend keep its queue position" is the easiest rule to get subtly wrong.
 
-Order book alone, one core, 2,000,000 operations (60% new limit orders, 30% cancels, 10% market orders):
+### How fast
+
+2,000,000 operations on one core: 60% new limit orders, 30% cancels, 10% market orders.
 
 | | |
 |---|---|
 | Throughput | 4.76 million operations/sec |
-| p50 latency | 125 ns |
-| p99 latency | 625 ns |
+| p50 | 125 ns |
+| p99 | 625 ns |
 
-Apple M4, Release build. Details and caveats in [docs/benchmark.md](docs/benchmark.md). This does not include the network or logging: through the TCP server every order also pays for JSON parsing and a flushed log line.
+That's on an Apple M4, Release build, and it is **only the data structure**. No network, no logging. Through the TCP server each order also gets parsed from JSON and written to a log file that's flushed every line, which is far slower, and I haven't measured that path. Also, the timer calls themselves cost tens of nanoseconds, so don't read much into the exact p50. More in [docs/benchmark.md](docs/benchmark.md).
 
-## The protocol
+A flat array indexed by price would beat the map. It needs a bounded price range though, and this is already much faster than anything here needs.
 
-Newline-delimited JSON over TCP. In: `NEW`, `CANCEL`, `AMEND`. Out: `ACK`, `REJECT`, `FILL` to the order's owner, and `BOOK_TOP` to everyone when the best bid or ask changes.
+## The wire protocol
+
+One JSON object per line over TCP.
 
 ```json
 {"type": "NEW", "id": "TWAP.s0", "symbol": "ACME", "side": "BUY", "order_type": "LIMIT", "price": 10000, "qty": 500}
@@ -92,62 +93,56 @@ Newline-delimited JSON over TCP. In: `NEW`, `CANCEL`, `AMEND`. Out: `ACK`, `REJE
 {"type": "FILL", "id": "TWAP.s0", "symbol": "ACME", "price": 10000, "qty": 120, "remaining": 380}
 ```
 
-Full reference, including how each message maps to FIX: [docs/protocol.md](docs/protocol.md).
+Clients send `NEW`, `CANCEL` and `AMEND`. The engine answers with `ACK` or `REJECT`, sends a `FILL` to each side of every trade, and broadcasts `BOOK_TOP` whenever the best bid or ask changes.
 
-## The execution algos
+Real systems use FIX for this. I went with JSON lines because I can watch the traffic with `nc` and read the log in a few lines of Python, and writing a FIX parser wouldn't have taught me anything about matching or execution. [docs/protocol.md](docs/protocol.md) has the full reference and which FIX message each one corresponds to.
 
-Both split the parent order into slices over time. In each slice the client:
+The engine is one thread running a `poll()` loop. Orders are handled strictly in the order they arrive, so there are no locks and never any doubt about who was first.
 
-1. places a limit order at the touch (best bid when buying), so it earns the spread if someone trades with it,
-2. at the end of the slice, cancels whatever is unfilled and crosses the spread for the shortfall (a market order, or a limit order at the parent's limit price if it has one).
+A small thing that made the client much simpler: the `ACK` says how much filled immediately (`filled_qty`). Otherwise the client has to guess when it has seen the last `FILL` for an order it just sent, and the only way to guess is a timeout.
 
-The algos differ only in how big each slice is:
+## The execution client (`ems/`)
 
-- **TWAP** (time-weighted): equal slices.
-- **VWAP** (volume-weighted): slices in proportion to a volume profile from `config/volume_profile.json`. The profile is U-shaped, more at the start and end and less in the middle, like a real trading day. The idea is to trade more when the market is busier and your order is a smaller part of it.
+A trader who wants 50,000 shares doesn't send one order for 50,000, because that would eat through the book and move the price against them. An execution management system splits the "parent" order into small "child" orders spread over time. This is a small one of those.
 
-The client keeps per-parent state (sent, filled, remaining, average fill price) and handles rejects, partial fills, and the case where a fill and a cancel cross on the wire. The executor talks to a small `Connection` trait, so the tests run it against a fake engine with a fake clock: a 10-slice order runs in microseconds and every test is deterministic.
+Both algos cut the parent order into time slices. In every slice the client does the same two things:
 
-## Execution results
+1. Rest a limit order at the touch (the best bid, if buying). If somebody sells into it, you bought without paying the spread.
+2. When the slice is up, cancel what didn't fill and cross the spread for the rest. That's a market order, or a limit order at the parent's limit price if it has one.
 
-The same parent order (buy 5,000 shares in 10 slices of 400 ms) was run with each algo against the same 20 seeded markets.
+The only difference is slice size. **TWAP** makes them equal. **VWAP** sizes them by a volume profile in `config/volume_profile.json`, which is U-shaped like a real trading day: busy at the open and the close, quiet in the middle. The theory is that you trade more when there's more volume to hide in.
 
-| Algo | Mean slippage vs arrival | Median | Worst run | Mean vs market VWAP | Fill rate | Avg child orders |
+The part of this I'm happiest with is how it's tested. The executor only talks to a `Connection` trait and a `Clock` trait. In tests both are fakes, and the fake clock only moves when the executor waits. So a 10-slice order "runs" in microseconds, and I can set up the nasty case where a fill arrives after the cancel has been sent but before the engine has answered. Good luck hitting that on purpose with real sockets.
+
+## TWAP vs VWAP
+
+Same parent order (buy 5,000 shares, 10 slices of 400 ms), each algo, same 20 seeded markets.
+
+| | Mean slippage | Median | Worst run | vs market VWAP | Fill rate | Child orders |
 |---|---|---|---|---|---|---|
 | TWAP | +2.82 bps | +2.45 bps | +8.61 bps | +0.36 bps | 100% | 15.4 |
 | VWAP | +2.55 bps | +2.02 bps | +8.77 bps | +0.38 bps | 100% | 14.8 |
 
-Slippage is the average fill price against the mid price when the order arrived. Positive means paying more than the arrival price.
+Slippage is the average price I paid compared with the mid price when the order arrived. Positive means I paid more.
 
-**The two algos came out the same.** VWAP had lower slippage in 10 of the 20 runs, and a 0.27 bps difference in the mean is well inside the run-to-run spread of about 3 bps. I think that is the right result for this simulator: the background price is a random walk that doesn't react to my order, so there is no market impact for VWAP to reduce by trading in the busy periods. What decides each run is which way the price drifted while the order was working. Per-run numbers and the reasoning are in [docs/execution-report.md](docs/execution-report.md).
+VWAP "won" 10 of 20 runs. A 0.27 bps difference in the mean, when single runs vary by about 3 bps, is nothing.
 
-## Tests
+Here's why, as far as I can tell. In my fake market the price is a random walk that has no idea my order exists. In a real market a big buy order pushes the price up, and VWAP's whole point is to reduce that push by trading when the market is busy. Mine has no push to reduce. All my order can do is eat the visible book, and both algos do that about equally.
 
-| | Count | Covers |
-|---|---|---|
-| C++ (GoogleTest) | 31 | resting, crossing, partial fills across levels, time priority, market orders on empty and thin books, cancel of a partly filled order, amends that keep and lose priority, rejects |
-| Scala (munit) | 26 | slicing math always sums to the parent quantity, each executor path against a fake engine: passive fill, cancel and cross, partial fill, reject, cancel/fill race, limit price |
-| Python (pytest) | 3 | slippage and VWAP maths on a hand-built event log |
+What actually decides each run is luck: which way the price drifted. In the +8 bps runs the market walked up while I was buying. In the -0.5 bps runs it walked down, my resting bids all got hit, and I never had to cross the spread.
 
-CI builds and tests the engine with both gcc and clang on Ubuntu, runs the Scala tests, and runs two full seeded scenarios end to end (engine + flow + EMS + report).
+So the simulator can't tell the two algos apart, and to make it able to I'd need background orders that react to mine. That's the next thing I'd build. Per-run numbers: [docs/execution-report.md](docs/execution-report.md).
 
-## Design decisions
+One more caveat. The background orders for a given seed are always the same, but everything runs on real sleeps, so how they interleave with my orders changes a little between runs. You'll get slightly different numbers than I did.
 
-- **Integer ticks for prices.** Floating point can't represent 0.1 exactly, and an order book compares prices for equality all the time. With integers, two orders at the same price are always at the same level.
-- **`std::map` + `std::list` + a hash index.** It is the textbook structure and every operation's cost is easy to state. A flat array indexed by price would be faster and more cache-friendly, but needs a bounded price range, and 4.7 million operations a second is far more than this simulator needs.
-- **One thread.** The engine is a single `poll()` loop. Orders are processed in the order they arrive, so there are no locks and no question about which order came first. Real exchanges also keep the matching core for one book single-threaded for this reason.
-- **JSON lines instead of FIX.** I can read the traffic with `nc` and parse the log with five lines of Python. FIX would be the right choice for talking to real counterparties, and the protocol doc shows how the messages map across.
-- **`filled_qty` in the ACK.** The client needs to know when it has seen all the fills for an order it just sent. Telling it up front how much filled immediately is simpler than a timeout.
-- **The algos are tested without a network or a clock.** The executor depends on a `Connection` and a `Clock` trait. That made the cancel/fill race testable, which would be nearly impossible to hit on purpose with real sockets.
+## What's not there
 
-## What I'd do next
+- Self-trade prevention. A client can trade with its own resting order.
+- Simulated time. Driving all three programs from one clock would make runs exactly repeatable.
+- A market that reacts to my orders (see above).
+- A benchmark of the TCP path.
+- Docker. Right now you need all four toolchains installed.
 
-- Self-trade prevention. Right now a client can trade with its own resting order.
-- Make the scenarios deterministic by driving everything from simulated time instead of wall-clock sleeps. Today the same seed gives the same background orders but not the same interleaving with the EMS.
-- A participation-rate (POV) algo, and letting VWAP adapt to the volume it actually sees instead of a fixed profile.
-- Benchmark the TCP path, then move logging off the matching thread.
-- A Docker Compose file so the whole thing runs with one command and no local toolchain.
+CI builds the engine with both gcc and clang, runs the Scala tests, and does two full runs end to end (engine, flow, client, report).
 
-## License
-
-MIT
+MIT license.
