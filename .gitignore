@@ -1,0 +1,10 @@
+engine/build/
+ems/target/
+ems/project/target/
+ems/project/project/
+logs/
+.venv/
+__pycache__/
+.pytest_cache/
+.bsp/
+.DS_Store
