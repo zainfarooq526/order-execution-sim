@@ -24,9 +24,10 @@ QTY, SLICES, SLICE_MS = 5000, 10, 400
 
 
 def ems_classpath():
-    out = subprocess.run(["sbt", "-batch", "-error", "compile", "export Runtime/fullClasspath"], cwd=ROOT / "ems",
-                         capture_output=True, text=True, check=True).stdout
-    return out.strip().splitlines()[-1]
+    out = subprocess.run(["sbt", "-batch", "-error", "-no-colors", "compile", "export Runtime/fullClasspath"],
+                         cwd=ROOT / "ems", capture_output=True, text=True, check=True).stdout
+    # sbt can print other lines (and terminal control codes) around it, so pick the line that is the classpath
+    return next(line.strip() for line in reversed(out.splitlines()) if "target" in line and "classes" in line)
 
 
 def run_one(seed, algo, port, classpath):
