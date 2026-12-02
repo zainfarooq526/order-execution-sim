@@ -34,8 +34,10 @@ latency p99:     625 ns
 latency p99.9:   1708 ns
 ```
 
-## What this does and doesn't say
+## Caveats
 
-- Each operation is timed with two `steady_clock::now()` calls, which cost tens of nanoseconds themselves on this machine. The p50 is close to that floor, so read it as "about a hundred nanoseconds", not as an exact figure.
-- This is the data structure by itself. Through the TCP server every order also pays for a JSON parse, a log line flushed to disk, and a `send`, which is orders of magnitude more. I have not benchmarked the server.
-- The book grows to about 420,000 resting orders during the run, so the p99 includes `std::map` lookups in a tree with many price levels and the occasional allocation.
+Don't take the p50 literally. Each operation is timed with two `steady_clock::now()` calls, and those cost tens of nanoseconds each on this machine, so a lot of that 125 ns is the timer. "About a hundred nanoseconds" is as precise as I'd go.
+
+This is the order book only. Through the TCP server every order also gets a JSON parse, a log line flushed to disk and a `send`, which is orders of magnitude slower. I haven't benchmarked that path.
+
+The book grows to about 420,000 resting orders during the run, so the p99 includes `std::map` lookups in a tree with many price levels and the odd allocation.

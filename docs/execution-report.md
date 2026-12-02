@@ -63,8 +63,12 @@ VWAP had lower slippage than TWAP in 10 of 20 runs.
 
 ## Notes
 
-- There is no real difference between the two algos here. Mean slippage is 2.82 bps for TWAP and 2.55 bps for VWAP, the spread between runs is about 3 bps, and VWAP won exactly half of them. A 0.27 bps gap is noise at 20 runs.
-- That is the expected result for this setup, not a bug. Both algos use the same slice logic (rest at the touch, cross at the end), and the simulated market's price is a random walk that doesn't react to our order. VWAP's advantage in a real market comes from hiding in the busy periods so you move the price less, and this market has no price impact beyond eating the visible book.
-- What decides slippage in a run is which way the market drifted. In the runs with +7 to +9 bps the mid walked up while a buy order was working. In the runs at -0.5 bps it walked down, the passive bids were all hit, and the order never had to cross.
-- Against the market's own VWAP both algos are within about 0.4 bps on average, which is what a schedule-following algo should manage.
-- Every run filled 100%, because the crossing order at the end of each slice is a market order and the book always had enough depth.
+The two algos came out the same. 2.82 bps against 2.55 bps, with runs varying by about 3 bps and VWAP ahead in exactly half of them, is noise.
+
+I think that's the right answer for this setup and not a bug. Both algos use the same slice logic (rest at the touch, cross at the end of the slice), and the fake market's price is a random walk that doesn't react to my order. VWAP is supposed to help by trading when the market is busy so you move the price less. Here there's no price impact to reduce, beyond eating the visible book.
+
+What decides a run is which way the market drifted. In the +7 to +9 bps runs the mid walked up while the buy order was working. In the -0.5 bps runs it walked down, every passive bid got hit, and the order never had to cross.
+
+Against the market's own VWAP both are within about 0.4 bps on average, which is about what you'd hope for from something that just follows a schedule.
+
+Every run filled 100% because the cross at the end of each slice is a market order and the book always had enough on it.
